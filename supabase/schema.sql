@@ -1,0 +1,31 @@
+create table public.admins (id uuid primary key references auth.users(id) on delete cascade);
+create table public.businesses (id uuid primary key default gen_random_uuid(), name text not null, slug text unique not null check(slug ~ '^[a-z0-9-]{1,100}$'), category text not null default '', description text not null default '', logo_url text not null default '', accent text not null default '#285e50', theme text not null default 'light' check(theme in ('light','dark')), published boolean not null default false, created_at timestamptz default now());
+create table public.links (id uuid primary key default gen_random_uuid(), business_id uuid not null references public.businesses(id) on delete cascade, kind text not null, label text not null, subtitle text not null default '', url text not null check(url ~ '^https?://'), position int not null default 0, enabled boolean not null default true);
+create table public.events (id bigint generated always as identity primary key, business_id uuid not null references public.businesses(id) on delete cascade, link_id uuid references public.links(id) on delete set null, event_type text not null check(event_type in ('view','click')), created_at timestamptz not null default now());
+create index events_business_time on public.events(business_id,created_at);
+alter table public.admins enable row level security;
+alter table public.businesses enable row level security;
+alter table public.links enable row level security;
+alter table public.events enable row level security;
+create function public.is_admin() returns boolean language sql stable security definer set search_path='' as $$ select exists(select 1 from public.admins where id=auth.uid()) $$;
+create policy admin_self on public.admins for select to authenticated using(id=auth.uid());
+create policy business_public on public.businesses for select to anon,authenticated using(published);
+create policy business_admin on public.businesses for all to authenticated using(public.is_admin()) with check(public.is_admin());
+create policy link_public on public.links for select to anon,authenticated using(enabled and exists(select 1 from public.businesses b where b.id=business_id and b.published));
+create policy link_admin on public.links for all to authenticated using(public.is_admin()) with check(public.is_admin());
+create policy event_admin on public.events for select to authenticated using(public.is_admin());
+create function public.record_event(p_slug text,p_link uuid) returns void language plpgsql security definer set search_path='' as $$ declare bid uuid; begin select id into bid from public.businesses where slug=p_slug and published; if bid is null then raise exception 'Unknown business'; end if; if p_link is not null and not exists(select 1 from public.links where id=p_link and business_id=bid and enabled) then raise exception 'Unknown link'; end if; insert into public.events(business_id,link_id,event_type) values(bid,p_link,case when p_link is null then 'view' else 'click' end); end $$;
+revoke all on function public.record_event(text,uuid) from public;
+grant execute on function public.record_event(text,uuid) to anon,authenticated;
+insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types) values('logos','logos',true,2097152,array['image/png','image/jpeg','image/webp']);
+create policy logos_public on storage.objects for select using(bucket_id='logos');
+create policy logos_admin_insert on storage.objects for insert to authenticated with check(bucket_id='logos' and public.is_admin());
+create policy logos_admin_delete on storage.objects for delete to authenticated using(bucket_id='logos' and public.is_admin());
+-- Atomic save: preserve existing link IDs and analytics when editing.
+create function public.save_business(p_business jsonb,p_links jsonb) returns uuid language plpgsql security invoker set search_path='' as $$ declare bid uuid; item jsonb; lid uuid; keep_ids uuid[] := '{}'; begin if not public.is_admin() then raise exception 'Unauthorized'; end if; if jsonb_array_length(p_links)>12 then raise exception 'Too many links'; end if; bid := nullif(p_business->>'id','')::uuid; if bid is null then insert into public.businesses(name,slug,category,description,logo_url,accent,theme,published) values(p_business->>'name',p_business->>'slug',p_business->>'category',p_business->>'description',p_business->>'logo_url',p_business->>'accent',p_business->>'theme',(p_business->>'published')::boolean) returning id into bid; else update public.businesses set name=p_business->>'name',category=p_business->>'category',description=p_business->>'description',logo_url=p_business->>'logo_url',accent=p_business->>'accent',theme=p_business->>'theme',published=(p_business->>'published')::boolean where id=bid; if not found then raise exception 'Unknown business'; end if; end if; for item in select * from jsonb_array_elements(p_links) loop lid := nullif(item->>'id','')::uuid; if lid is null then insert into public.links(business_id,kind,label,subtitle,url,position,enabled) values(bid,item->>'kind',item->>'label',item->>'subtitle',item->>'url',(item->>'position')::int,(item->>'enabled')::boolean) returning id into lid; else update public.links set kind=item->>'kind',label=item->>'label',subtitle=item->>'subtitle',url=item->>'url',position=(item->>'position')::int,enabled=(item->>'enabled')::boolean where id=lid and business_id=bid; if not found then raise exception 'Unknown link'; end if; end if; keep_ids:=array_append(keep_ids,lid); end loop; delete from public.links where business_id=bid and not(id=any(keep_ids)); return bid; end $$;
+revoke all on function public.save_business(jsonb,jsonb) from public;
+grant execute on function public.save_business(jsonb,jsonb) to authenticated;
+create function public.business_stats() returns table(business_id uuid,link_id uuid,event_type text,total bigint) language sql security invoker set search_path='' as $$ select e.business_id,e.link_id,e.event_type,count(*) from public.events e group by e.business_id,e.link_id,e.event_type $$;
+revoke all on function public.business_stats() from public;
+grant execute on function public.business_stats() to authenticated;
+-- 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
